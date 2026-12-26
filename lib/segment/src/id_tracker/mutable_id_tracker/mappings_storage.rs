@@ -136,7 +136,8 @@ pub(super) struct LoadedMappings {
 /// Load point mappings from the given file.
 /// Returns loaded point mappings and the number of bytes read from the file.
 ///
-/// If the file ends with an incomplete entry, it is truncated from the file.
+/// If the file ends with an incomplete entry, it is truncated from the file. After a power loss, the
+/// missing part of the last flush can also read as zeros, these are truncated as well.
 pub(super) fn load_mappings(
     mappings_path: &Path,
     deferred_internal_id: Option<PointOffsetType>,
@@ -146,13 +147,12 @@ pub(super) fn load_mappings(
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
 
-    let (mappings, abandoned_relocations) =
+    let (mappings, abandoned_relocations, read_to) =
         replay_mappings(&mut reader, deferred_internal_id, has_version)?;
 
-    let read_to = reader.stream_position()?;
     reader.into_inner().drop_cache()?;
 
-    // If reader is not fully exhausted, there's an incomplete entry at the end, truncate the file
+    // If not everything was read, there's an incomplete entry or zeros at the end, truncate the file
     // It can happen on crash while flushing. We must truncate the file here to not corrupt new
     // entries we append to the file
     debug_assert!(read_to <= file_len, "cannot read past the end of the file");
@@ -243,18 +243,21 @@ where
 /// `has_version` is only reliable on the first load after the crash: a later version write for a
 /// higher slot zero-fills the abandoned slot's entry and makes it look committed.
 ///
-/// Returns the mappings, and the points whose last insert was abandoned and that stay on their
-/// previous copy. The log still names the abandoned slot as theirs: the caller has to relink them
-/// to their previous copy in the log, see
+/// If the log ends in zeros, the last flush did not complete before a power loss. The zeros are
+/// ignored, and so is a last entry that is only partially written, see [`is_torn`].
+///
+/// Returns the mappings, the points whose last insert was abandoned and that stay on their
+/// previous copy, and the offset just past the last complete entry. The log still names the
+/// abandoned slot as theirs: the caller has to relink them to their previous copy in the log, see
 /// [`MutableIdTracker::open`](super::MutableIdTracker::open).
 ///
 /// See <https://github.com/qdrant/qdrant/pull/11633> for how points were lost and why keeping the
 /// previous copy is safe, and <https://github.com/qdrant/qdrant/pull/11641> for the relink.
 fn replay_mappings<R>(
-    reader: R,
+    mut reader: R,
     deferred_internal_id: Option<PointOffsetType>,
     has_version: impl Fn(PointOffsetType) -> bool,
-) -> OperationResult<(PointMappings, Vec<PointIdType>)>
+) -> OperationResult<(PointMappings, Vec<PointIdType>, u64)>
 where
     R: Read + Seek,
 {
@@ -279,30 +282,112 @@ where
     // Points whose last insert so far was abandoned while they stayed on their previous copy
     let mut abandoned = HashSet::new();
 
-    for change in read_mappings_iter(reader) {
-        match change? {
-            MappingChange::Insert(external_id, internal_id)
-                if !has_version(internal_id) && mappings.heads(&external_id).next().is_some() =>
-            {
-                // Keep the slot allocated: its storages may already hold data written for it
-                mappings.reserve_slot(internal_id);
-                abandoned.insert(external_id);
+    let mut apply = |change: MappingChange| match change {
+        MappingChange::Insert(external_id, internal_id)
+            if !has_version(internal_id) && mappings.heads(&external_id).next().is_some() =>
+        {
+            // Keep the slot allocated: its storages may already hold data written for it
+            mappings.reserve_slot(internal_id);
+            abandoned.insert(external_id);
+        }
+        MappingChange::Insert(external_id, internal_id) => {
+            mappings.set_link(external_id, internal_id);
+            abandoned.remove(&external_id);
+        }
+        MappingChange::Delete(external_id) | MappingChange::DeleteVersioned(external_id, _) => {
+            mappings.drop(external_id);
+            abandoned.remove(&external_id);
+        }
+    };
+
+    // Hold back the last change, we only know whether it is complete after seeing what follows it
+    let mut read_to = reader.stream_position()?;
+    let mut num_changes = 0;
+    let mut last_change = None;
+    let mut malformed = None;
+    for change in read_mappings_iter(&mut reader) {
+        match change {
+            Ok(change) => {
+                read_to += change.size();
+                num_changes += 1;
+                if let Some(previous) = last_change.replace(change) {
+                    apply(previous);
+                }
             }
-            MappingChange::Insert(external_id, internal_id) => {
-                mappings.set_link(external_id, internal_id);
-                abandoned.remove(&external_id);
-            }
-            MappingChange::Delete(external_id) | MappingChange::DeleteVersioned(external_id, _) => {
-                mappings.drop(external_id);
-                abandoned.remove(&external_id);
-            }
+            Err(err) => malformed = Some(err),
+        }
+    }
+
+    let zero_tail = is_zero_tail(&mut reader, read_to)?;
+    if let Some(err) = malformed
+        && !zero_tail
+    {
+        return Err(err);
+    }
+
+    if let Some(change) = last_change {
+        if zero_tail && is_torn(&mut reader, change, num_changes - 1)? {
+            read_to -= change.size();
+        } else {
+            apply(change);
         }
     }
 
     let mut abandoned = abandoned.into_iter().collect_vec();
     abandoned.sort_unstable();
 
-    Ok((mappings, abandoned))
+    Ok((mappings, abandoned, read_to))
+}
+
+/// Whether there is data from the given offset on, and all of it is zero
+///
+/// No entry starts with a zero byte. On a power loss the new length of the file can be persisted
+/// without the data that was appended, which then reads as zeros.
+fn is_zero_tail<R: Read + Seek>(reader: &mut R, offset: u64) -> io::Result<bool> {
+    reader.seek(io::SeekFrom::Start(offset))?;
+
+    let mut buf = [0; 4096];
+    let mut has_data = false;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(has_data),
+            Ok(len) if buf[..len].iter().all(|&byte| byte == 0) => has_data = true,
+            Ok(_) => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Whether the last change of a log that ends in zeros is only partially written
+///
+/// The zeros can start inside an entry. It still parses, but losing the end of an insert makes its
+/// internal ID smaller. New points always get the next slot and slots are never reused, so an insert
+/// is not complete if another point already had its slot. Applying it would take the slot away from
+/// that point.
+///
+/// Nothing shows whether a delete is complete, assume it is.
+///
+/// `num_previous` is the number of changes in the log before this one.
+fn is_torn<R: Read + Seek>(
+    reader: &mut R,
+    change: MappingChange,
+    num_previous: usize,
+) -> OperationResult<bool> {
+    let MappingChange::Insert(external_id, internal_id) = change else {
+        return Ok(false);
+    };
+
+    reader.rewind()?;
+    for previous in read_mappings_iter(reader).take(num_previous) {
+        if let MappingChange::Insert(other_id, slot) = previous?
+            && slot == internal_id
+            && other_id != external_id
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn reconcile_persisted_mapping_changes(

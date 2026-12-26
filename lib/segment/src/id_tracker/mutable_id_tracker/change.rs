@@ -19,6 +19,11 @@ pub(super) enum MappingChange {
 }
 
 impl MappingChange {
+    /// Size of the persisted change in bytes
+    pub(super) fn size(&self) -> u64 {
+        self.change_type().operation_size() as u64
+    }
+
     fn change_type(&self) -> MappingChangeType {
         match self {
             Self::Insert(PointIdType::NumId(_), _) => MappingChangeType::InsertNum,

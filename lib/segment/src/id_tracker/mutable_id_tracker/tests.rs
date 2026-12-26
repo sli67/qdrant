@@ -15,6 +15,7 @@ use super::mappings_storage::{load_mappings, mappings_path, read_mappings, read_
 use super::versions_storage::{
     VERSION_ELEMENT_SIZE, load_versions, store_version_changes, versions_path,
 };
+use crate::common::operation_error::OperationResult;
 use crate::id_tracker::compressed::compressed_point_mappings::CompressedPointMappings;
 use crate::id_tracker::delete_versions::DeleteVersioning;
 use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
@@ -333,7 +334,7 @@ fn test_point_mappings_deserializing_special() {
     );
 
     // Corrupt if reading invalid type byte
-    let buf = Cursor::new(b"\x00");
+    let buf = Cursor::new(b"\x07");
     assert!(
         read_mappings(buf, None, |_| true)
             .unwrap_err()
@@ -510,6 +511,148 @@ fn test_point_mappings_truncation() {
         Some(2)
     );
     assert_eq!(fs::metadata(&mappings_path).unwrap().len(), 26);
+}
+
+/// Serialize changes the way they are appended to the mappings file.
+fn mappings_bytes(changes: impl IntoIterator<Item = MappingChange>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for change in changes {
+        write_entry(&mut bytes, change).unwrap();
+    }
+    bytes
+}
+
+fn insert_num(external_id: u64, internal_id: PointOffsetType) -> MappingChange {
+    MappingChange::Insert(PointIdType::NumId(external_id), internal_id)
+}
+
+/// Load the given mappings file, and return the live points and the file size after loading.
+fn load_mappings_bytes(
+    bytes: &[u8],
+) -> OperationResult<(Vec<(PointIdType, PointOffsetType)>, usize)> {
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let path = mappings_path(segment_dir.path());
+    fs::write(&path, bytes).unwrap();
+
+    let loaded = load_mappings(&path, None, |_| true)?;
+    let file_len = fs::metadata(&path).unwrap().len();
+    assert_eq!(loaded.read_to, file_len);
+
+    let points = (0..loaded.mappings.total_point_count() as PointOffsetType)
+        .filter_map(|internal_id| Some((loaded.mappings.external_id(internal_id)?, internal_id)))
+        .collect();
+    Ok((points, file_len as usize))
+}
+
+/// Check that nothing is lost if zeros follow the given complete changes.
+#[track_caller]
+fn assert_kept_before_zeros(changes: impl IntoIterator<Item = MappingChange>) {
+    let mut bytes = mappings_bytes(changes);
+    let complete_len = bytes.len();
+    let (points, _) = load_mappings_bytes(&bytes).unwrap();
+
+    bytes.resize(complete_len + 572, 0);
+    assert_eq!(load_mappings_bytes(&bytes).unwrap(), (points, complete_len));
+}
+
+/// After a power loss the end of the file can read as zeros, if its new length was persisted but the
+/// appended data was not.
+#[test]
+fn test_zero_tail_is_truncated() {
+    // Nothing of the very first flush was persisted
+    assert_eq!(load_mappings_bytes(&[0; 5000]).unwrap(), (vec![], 0));
+
+    let complete = mappings_bytes([insert_num(7, 0), insert_num(8, 1)]);
+    for zeros in [1, 12, 13, 572, 10_000] {
+        let mut bytes = complete.clone();
+        bytes.resize(complete.len() + zeros, 0);
+        assert_eq!(
+            load_mappings_bytes(&bytes).unwrap(),
+            (
+                vec![(PointIdType::NumId(7), 0), (PointIdType::NumId(8), 1)],
+                complete.len(),
+            ),
+            "{zeros} zeros",
+        );
+    }
+}
+
+/// Zeros followed by other data are not explained by an incomplete flush.
+#[test]
+fn test_zeros_before_data_are_an_error() {
+    let mut bytes = mappings_bytes([insert_num(7, 0)]);
+    bytes.extend([0; 100]);
+    bytes.extend(mappings_bytes([insert_num(8, 1)]));
+    assert!(load_mappings_bytes(&bytes).is_err());
+}
+
+/// If the zeros start inside an insert it still parses, but links the point to a slot that another
+/// point had before. It must not be applied.
+#[test]
+fn test_torn_insert_is_dropped() {
+    // Slot 0 is free because its point was deleted, slot 45 because its point was moved
+    let log = mappings_bytes(
+        (0..300)
+            .map(|i| insert_num(1000 + u64::from(i), i))
+            .chain([MappingChange::Delete(PointIdType::NumId(1000))])
+            .chain([insert_num(1045, 300)]),
+    );
+    let (points, _) = load_mappings_bytes(&log).unwrap();
+    assert_eq!(points.len(), 299);
+
+    for external_id in [
+        PointIdType::NumId(0x0123_4567_89AB_CDEF),
+        PointIdType::Uuid(Uuid::from_u128(0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEF)),
+    ] {
+        // Slot 301 is stored as the bytes 45, 1, 0, 0
+        let insert = mappings_bytes([MappingChange::Insert(external_id, 301)]);
+
+        for persisted in 1..=insert.len() {
+            let mut bytes = log.clone();
+            bytes.extend(&insert[..persisted]);
+            bytes.resize(log.len() + 4096, 0);
+
+            // It is complete if only the zeros at its end are missing
+            let mut expected = (points.clone(), log.len());
+            if persisted >= insert.len() - 2 {
+                expected.0.push((external_id, 301));
+                expected.1 += insert.len();
+            }
+            assert_eq!(
+                load_mappings_bytes(&bytes).unwrap(),
+                expected,
+                "{persisted} bytes of {external_id} persisted",
+            );
+        }
+    }
+}
+
+/// A relink puts a point back at a slot it had before, see
+/// `relocation_without_persisted_version_keeps_previous_copy`. It must not be mistaken for a torn
+/// insert.
+#[test]
+fn test_relink_before_zeros_is_kept() {
+    assert_kept_before_zeros([
+        insert_num(7, 0),
+        insert_num(8, 1),
+        insert_num(7, 2),
+        insert_num(7, 0),
+    ]);
+}
+
+/// Logs migrated from RocksDB are ordered by external ID, and can end with a low internal ID.
+#[test]
+fn test_unordered_slots_before_zeros_are_kept() {
+    assert_kept_before_zeros([insert_num(7, 2), insert_num(8, 1), insert_num(9, 0)]);
+}
+
+#[test]
+fn test_delete_before_zeros_is_kept() {
+    assert_kept_before_zeros([
+        insert_num(7, 0),
+        insert_num(8, 1),
+        MappingChange::Delete(PointIdType::NumId(7)),
+    ]);
 }
 
 fn make_in_memory_tracker_from_memory() -> InMemoryIdTracker {
